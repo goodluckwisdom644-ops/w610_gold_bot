@@ -46,8 +46,16 @@ USE_SESS = False
 SL_BUF = 0.15
 MIN_RISK = 0.5
 RR1, RR2, RR3 = 1.0, 2.0, 3.0
+USE_BE = True
+REV_EXIT = True
+
 BALANCE = 1000.0
 RISK_PCT = 1.0
+
+USE_TRAIL_SL = True
+TRAIL_MULT = 2.0
+USE_RE = True
+PB_LEN = 20
 
 USE_SR = True
 SR_LEN = 10
@@ -153,7 +161,27 @@ def get_lot_size(symbol, risk_dist, close_px):
     lots = math.floor(raw * 100) / 100
     return "Below 0.01, skip" if lots < 0.01 else f"{lots:.2f}"
 
-state = {s: {"last_sig": 0, "last_ts": None} for s in SYMBOLS}
+# ── PER-SYMBOL TRADE & SIGNAL STATE
+state = {
+    s: {
+        "last_sig": 0,
+        "last_ts": None,
+        "pos": 0,
+        "entry": 0.0,
+        "sl": 0.0,
+        "risk": 0.0,
+        "tp1": 0.0,
+        "tp2": 0.0,
+        "tp3": 0.0,
+        "hits": 0,
+        "banked": 0.0,
+        "armed": 0,
+        "re_used": False,
+        "bars_since_entry": 999,
+        "bars_since_arm": 999
+    }
+    for s in SYMBOLS
+}
 
 def evaluate_symbol(symbol):
     df = fetch_candles(symbol, TIMEFRAME, 300)
@@ -163,12 +191,16 @@ def evaluate_symbol(symbol):
         return
 
     latest_ts = df["datetime"].iloc[-1]
-    if state[symbol]["last_ts"] == latest_ts:
+    st = state[symbol]
+    if st["last_ts"] == latest_ts:
         return
-    state[symbol]["last_ts"] = latest_ts
+    st["last_ts"] = latest_ts
+    st["bars_since_entry"] += 1
+    st["bars_since_arm"] += 1
 
     atr = calc_atr(df, 14)
     ema = df["close"].ewm(span=EMA_LEN, adjust=False).mean()
+    pb_ema = df["close"].ewm(span=PB_LEN, adjust=False).mean()
     t_line, t_dir = compute_trail(df, ATR_LEN, ATR_MULT)
     _, h_dir_s = compute_trail(df_1h, ATR_LEN, ATR_MULT)
     _, lock_dir_s = compute_trail(df_4h, ATR_LEN, ATR_MULT)
@@ -252,10 +284,96 @@ def evaluate_symbol(symbol):
             sweep_low_now = sl_flag
 
     i = len(df) - 1
-    cl, hi, lo = df["close"].iloc[i], df["high"].iloc[i], df["low"].iloc[i]
-    a_now, ema_now = atr.iloc[i], ema.iloc[i]
+    op, cl, hi, lo = df["open"].iloc[i], df["close"].iloc[i], df["high"].iloc[i], df["low"].iloc[i]
+    a_now, ema_now, pb_now = atr.iloc[i], ema.iloc[i], pb_ema.iloc[i]
     cur_tdir, prev_tdir = int(t_dir.iloc[i]), int(t_dir.iloc[i-1])
+    clean_sym = symbol.replace("/", "")
+    dec = 2 if "XAU" in symbol else (3 if "JPY" in symbol else 5)
 
+    # ── 1. MANAGE OPEN TRADE (SL, Breakeven, TP1, TP2, TP3, Trailing SL, Trend Flip)
+    if st["pos"] != 0 and st["bars_since_entry"] >= 1:
+        pos = st["pos"]
+        stop_hit = (lo <= st["sl"]) if pos == 1 else (hi >= st["sl"])
+
+        if stop_hit:
+            result_r = st["banked"] + (1.0 - st["hits"] / 3.0) * pos * (st["sl"] - st["entry"]) / st["risk"]
+            is_be = USE_BE and st["hits"] > 0
+            if is_be:
+                send_telegram(
+                    f"🛡️ BREAKEVEN / PROTECTED STOP HIT — {clean_sym} (15m)\n"
+                    f"Exit Price: {st['sl']:.{dec}f}\n"
+                    f"Net Result: {result_r:+.2f} R"
+                )
+            else:
+                send_telegram(
+                    f"❌ STOP LOSS HIT — {clean_sym} (15m)\n"
+                    f"SL Price: {st['sl']:.{dec}f}\n"
+                    f"Net Result: {result_r:+.2f} R"
+                )
+            if USE_RE and not st["re_used"] and cur_tdir == pos:
+                st["armed"] = pos
+                st["bars_since_arm"] = 0
+            st["pos"] = 0
+        else:
+            best = hi if pos == 1 else lo
+            if st["hits"] == 0 and pos * (best - st["tp1"]) >= 0:
+                st["hits"] = 1
+                st["banked"] += RR1 / 3.0
+                be_note = ""
+                if USE_BE:
+                    st["sl"] = st["entry"]
+                    be_note = f"\n🛡️ SL moved to Breakeven: {st['sl']:.{dec}f}"
+                send_telegram(
+                    f"🎯 TP1 HIT (+{RR1:.1f}R) — {clean_sym} (15m)\n"
+                    f"Target: {st['tp1']:.{dec}f}{be_note}"
+                )
+
+            if st["hits"] == 1 and pos * (best - st["tp2"]) >= 0:
+                st["hits"] = 2
+                st["banked"] += RR2 / 3.0
+                send_telegram(
+                    f"🎯🎯 TP2 HIT (+{RR2:.1f}R) — {clean_sym} (15m)\n"
+                    f"Target: {st['tp2']:.{dec}f}\n"
+                    f"📈 Trailing stop now active"
+                )
+
+            if st["hits"] == 2 and pos * (best - st["tp3"]) >= 0:
+                st["hits"] = 3
+                st["banked"] += RR3 / 3.0
+                send_telegram(
+                    f"🏆 TP3 FULL TARGET HIT (+{RR3:.1f}R) — {clean_sym} (15m)\n"
+                    f"Target: {st['tp3']:.{dec}f}\n"
+                    f"Total Net Result: +{st['banked']:.2f} R"
+                )
+                st["pos"] = 0
+
+    # Trailing stop update after TP2
+    if USE_TRAIL_SL and st["pos"] != 0 and st["hits"] >= 2:
+        pos = st["pos"]
+        cand = cl - pos * TRAIL_MULT * a_now
+        if pos == 1:
+            cand = min(max(cand, st["tp1"]), cl - 1e-5)
+            st["sl"] = max(st["sl"], cand)
+        else:
+            cand = max(min(cand, st["tp1"]), cl + 1e-5)
+            st["sl"] = min(st["sl"], cand)
+
+    if cur_tdir != prev_tdir:
+        st["re_used"] = False
+        st["armed"] = 0
+
+    # Trend flip exit
+    if REV_EXIT and ONE_PER and MODE == "Trend flip" and st["pos"] != 0 and cur_tdir != prev_tdir and cur_tdir == -st["pos"]:
+        pos = st["pos"]
+        flip_r = st["banked"] + (1.0 - st["hits"] / 3.0) * pos * (cl - st["entry"]) / st["risk"]
+        send_telegram(
+            f"🔄 TREND FLIP EXIT — {clean_sym} (15m)\n"
+            f"Closed at: {cl:.{dec}f}\n"
+            f"Net Result: {flip_r:+.2f} R"
+        )
+        st["pos"] = 0
+
+    # ── 2. CHECK FOR NEW ENTRY OR RE-ENTRY
     rng = df["high"] - df["low"]
     clv = np.where(rng > 0, ((df["close"] - df["low"]) - (df["high"] - df["close"])) / rng, 0.0)
     vol_s = df["volume"].replace(0, 1.0)
@@ -288,16 +406,30 @@ def evaluate_symbol(symbol):
     raw_l = (use_flip and (cur_tdir == 1 if ONE_PER else flip_l)) or (use_sweep and sweep_low_now)
     raw_s = (use_flip and (cur_tdir == -1 if ONE_PER else flip_s)) or (use_sweep and sweep_high_now)
 
-    st = state[symbol]
     if st["last_sig"] != 0 and cur_tdir != prev_tdir and cur_tdir == -st["last_sig"]:
         st["last_sig"] = 0
 
-    sig_l = filters_ok and raw_l and not raw_s and score_l >= MIN_SCORE and allow_l and (not ONE_PER or st["last_sig"] != 1)
-    sig_s = filters_ok and raw_s and not raw_l and score_s >= MIN_SCORE and allow_s and (not ONE_PER or st["last_sig"] != -1)
+    ready = filters_ok and st["bars_since_entry"] > COOLDOWN
+    sig_l = ready and raw_l and not raw_s and score_l >= MIN_SCORE and allow_l and (not ONE_PER or st["last_sig"] != 1)
+    sig_s = ready and raw_s and not raw_l and score_s >= MIN_SCORE and allow_s and (not ONE_PER or st["last_sig"] != -1)
 
-    if sig_l or sig_s:
-        want = 1 if sig_l else -1
-        st["last_sig"] = want
+    # Pullback re-entry check
+    can_re = ready and st["pos"] == 0 and st["armed"] != 0 and cur_tdir == st["armed"] and st["bars_since_arm"] >= 1
+    re_l = can_re and st["armed"] == 1 and lo <= pb_now and cl > pb_now and cl > op and score_l >= MIN_SCORE and allow_l
+    re_s = can_re and st["armed"] == -1 and hi >= pb_now and cl < pb_now and cl < op and score_s >= MIN_SCORE and allow_s
+
+    want = 1 if sig_l else (-1 if sig_s else (1 if re_l else (-1 if re_s else 0)))
+    is_re = (not sig_l) and (not sig_s) and (re_l or re_s)
+
+    if want != 0 and (st["pos"] == 0 or (REV_EXIT and want != st["pos"])):
+        if st["pos"] != 0:
+            prev_pos = st["pos"]
+            rev_r = st["banked"] + (1.0 - st["hits"] / 3.0) * prev_pos * (cl - st["entry"]) / st["risk"]
+            send_telegram(
+                f"🔄 OPPOSITE SIGNAL EXIT — {clean_sym} (15m)\n"
+                f"Closed at: {cl:.{dec}f} | Net Result: {rev_r:+.2f} R"
+            )
+
         raw_sl = t_line.iloc[i]
         if want == 1 and sweep_low_now and USE_SWEEP:
             raw_sl = lo - SL_BUF * a_now
@@ -310,11 +442,26 @@ def evaluate_symbol(symbol):
         tp2 = cl + want * risk * RR2
         tp3 = cl + want * risk * RR3
         lots = get_lot_size(symbol, risk, cl)
-        dec = 2 if "XAU" in symbol else (3 if "JPY" in symbol else 5)
         sc = score_l if want == 1 else score_s
 
+        st["pos"] = want
+        st["entry"] = cl
+        st["sl"] = sl
+        st["risk"] = risk
+        st["tp1"] = tp1
+        st["tp2"] = tp2
+        st["tp3"] = tp3
+        st["hits"] = 0
+        st["banked"] = 0.0
+        st["bars_since_entry"] = 0
+        st["armed"] = 0
+        if is_re:
+            st["re_used"] = True
+        st["last_sig"] = want
+
+        prefix = "RE-" if is_re else ""
         msg = (
-            f"{'🟢 BUY' if want == 1 else '🔴 SELL'} {symbol.replace('/', '')} (15m) — Score {sc}/6\n"
+            f"{'🟢 ' + prefix + 'BUY' if want == 1 else '🔴 ' + prefix + 'SELL'} {clean_sym} (15m) — Score {sc}/6\n"
             f"Entry: {cl:.{dec}f}\n"
             f"SL: {sl:.{dec}f}\n"
             f"TP1: {tp1:.{dec}f}\n"
@@ -326,7 +473,7 @@ def evaluate_symbol(symbol):
         send_telegram(msg)
 
 def bot_loop():
-    send_telegram("✅ w610 Trend v3 Bot is LIVE on 15m (XAUUSD, EURUSD, GBPUSD, USDJPY, GBPJPY, AUDUSD).")
+    send_telegram("✅ w610 Trend v3 Bot is LIVE on 15m with full TP1/TP2/TP3, Breakeven, Trailing SL & Re-Entry alerts.")
     while True:
         now = datetime.now(timezone.utc)
         wait_sec = ((TF_MIN - (now.minute % TF_MIN)) * 60) - now.second + 2
