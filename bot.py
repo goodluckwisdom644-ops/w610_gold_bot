@@ -62,7 +62,7 @@ def health():
     return "w610 Trend v3 Bot is running", 200
 
 def send_telegram(text):
-    url = f"https://telegram.org{TELEGRAM_TOKEN}/sendMessage"
+url = "https://" + "api.telegram.org/bot" + TELEGRAM_TOKEN + "/sendMessage"
     try:
         r = requests.post(url, json={"chat_id": CHAT_ID, "text": text}, timeout=10)
         if r.status_code != 200:
@@ -71,7 +71,7 @@ def send_telegram(text):
         print(f"Telegram error: {e}")
 
 def fetch_candles(symbol, interval, outputsize=300):
-    url = "https://twelvedata.com"
+url = "https://" + "twelvedata.com"
     params = {
         "symbol": symbol,
         "interval": interval,
