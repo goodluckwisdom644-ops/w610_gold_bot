@@ -11,8 +11,8 @@ TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "")
 CHAT_ID        = os.getenv("CHAT_ID", "")
 TWELVE_API_KEY = os.getenv("TWELVE_API_KEY", "")
 
-# Kept to 2 high-momentum pairs (6 API calls per 15m) to stay under Twelve Data's 8 calls/min free limit
-SYMBOLS = ["XAU/USD", "GBP/JPY"]
+# Gold + Top 5 Trending Forex Pairs
+SYMBOLS = ["XAU/USD", "EUR/USD", "GBP/USD", "USD/JPY", "GBP/JPY", "AUD/USD"]
 TIMEFRAME = "15min"
 TF_MIN = 15
 
@@ -55,7 +55,9 @@ USE_LOCK = True
 def send_telegram(text):
     url = f"https://telegram.org{TELEGRAM_TOKEN}/sendMessage"
     try:
-        requests.post(url, json={"chat_id": CHAT_ID, "text": text}, timeout=10)
+        r = requests.post(url, json={"chat_id": CHAT_ID, "text": text}, timeout=10)
+        if r.status_code != 200:
+            print(f"Telegram failed: {r.text}")
     except Exception as e:
         print(f"Telegram error: {e}")
 
@@ -68,7 +70,11 @@ def fetch_candles(symbol, interval, outputsize=300):
         "apikey": TWELVE_API_KEY,
         "order": "ASC"
     }
-    r = requests.get(url, params=params, timeout=15).json()
+    try:
+        r = requests.get(url, params=params, timeout=15).json()
+    except Exception as e:
+        print(f"Request error for {symbol}: {e}")
+        return None
     if "values" not in r:
         print(f"Data error for {symbol} ({interval}): {r.get('message', r)}")
         return None
@@ -126,7 +132,14 @@ def get_lot_size(symbol, risk_dist, close_px):
     if risk_dist <= 0:
         return "0.00"
     lot_units = 100.0 if "XAU" in symbol else 100000.0
-    fx_to_usd = 1.0 if symbol.endswith("/USD") else (1.0 / close_px if symbol.startswith("USD/") else 0.0065)
+    if symbol.endswith("/USD"):
+        fx_to_usd = 1.0
+    elif symbol.startswith("USD/"):
+        fx_to_usd = 1.0 / close_px
+    elif symbol.endswith("/JPY"):
+        fx_to_usd = 0.0065
+    else:
+        fx_to_usd = 1.0
     raw = (BALANCE * (RISK_PCT / 100.0)) / (risk_dist * lot_units * fx_to_usd)
     lots = math.floor(raw * 100) / 100
     return "Below 0.01, skip" if lots < 0.01 else f"{lots:.2f}"
@@ -304,7 +317,7 @@ def evaluate_symbol(symbol):
         send_telegram(msg)
 
 if __name__ == "__main__":
-    send_telegram("✅ w610 Trend v3 Bot is live on 15m (XAUUSD & GBPJPY).")
+    send_telegram("✅ w610 Trend v3 Bot is LIVE on 15m (XAUUSD, EURUSD, GBPUSD, USDJPY, GBPJPY, AUDUSD).")
     while True:
         now = datetime.now(timezone.utc)
         wait_sec = ((TF_MIN - (now.minute % TF_MIN)) * 60) - now.second + 2
@@ -312,6 +325,10 @@ if __name__ == "__main__":
             wait_sec += TF_MIN * 60
         time.sleep(wait_sec)
 
-        for sym in SYMBOLS:
-            evaluate_symbol(sym)
-            time.sleep(2)
+        # Process 2 symbols per minute (6 API credits) to respect Twelve Data's 8/min free limit
+        for idx in range(0, len(SYMBOLS), 2):
+            batch = SYMBOLS[idx:idx+2]
+            for sym in batch:
+                evaluate_symbol(sym)
+            if idx + 2 < len(SYMBOLS):
+                time.sleep(62)
