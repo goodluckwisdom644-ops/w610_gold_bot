@@ -79,7 +79,7 @@ def send_telegram(text):
         print(f"Telegram error: {e}")
 
 def fetch_candles(symbol, interval, outputsize=300):
-    url = "https://" + "twelvedata.com"
+    url = "https://" + "api." + "twelvedata.com" + "/time_series"
     params = {
         "symbol": symbol,
         "interval": interval,
