@@ -13,13 +13,13 @@ TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "9209316467:AAHEMubvHXBwSTIDsMsc-mv
 CHAT_ID        = os.getenv("CHAT_ID", "-1005692437455")
 TWELVE_API_KEY = os.getenv("TWELVE_API_KEY", "d4af71b3d6e349cc8957d8db35651523")
 
-# Gold + Top 5 Trending Forex Pairs
-SYMBOLS = ["XAU/USD", "EUR/USD", "GBP/USD", "USD/JPY", "GBP/JPY", "AUD/USD"]
+# Gold + GBPJPY first (checked 2 seconds after candle close)
+SYMBOLS = ["XAU/USD", "GBP/JPY", "EUR/USD", "GBP/USD", "USD/JPY", "AUD/USD"]
 TIMEFRAME = "15min"
 TF_MIN = 15
 
-# ── INDICATOR INPUTS (Matching w610 Trend v3)
-MODE = "Trend flip"
+# ── INDICATOR INPUTS (Matching your TradingView w610 Trend v3 settings)
+MODE = "Both"
 MIN_SCORE = 3
 ONE_PER = True
 COOLDOWN = 3
@@ -161,11 +161,11 @@ def get_lot_size(symbol, risk_dist, close_px):
     lots = math.floor(raw * 100) / 100
     return "Below 0.01, skip" if lots < 0.01 else f"{lots:.2f}"
 
-# ── PER-SYMBOL TRADE & SIGNAL STATE
 state = {
     s: {
         "last_sig": 0,
         "last_ts": None,
+        "synced": False,
         "pos": 0,
         "entry": 0.0,
         "sl": 0.0,
@@ -208,6 +208,13 @@ def evaluate_symbol(symbol):
     h_dir = int(h_dir_s.iloc[-1])
     lock_dir = int(lock_dir_s.iloc[-1])
     adx = calc_adx(df, 14)
+
+    # On very first run after startup, lock into the existing trend so we don't send an old mid-trend alert
+    if not st["synced"]:
+        st["last_sig"] = int(t_dir.iloc[-1])
+        st["synced"] = True
+        print(f"Synced {symbol} to existing trend ({st['last_sig']})")
+        return
 
     sweep_hi_levels, sweep_lo_levels = [], []
     sr_hi_levels, sr_lo_levels = [], []
@@ -347,7 +354,6 @@ def evaluate_symbol(symbol):
                 )
                 st["pos"] = 0
 
-    # Trailing stop update after TP2
     if USE_TRAIL_SL and st["pos"] != 0 and st["hits"] >= 2:
         pos = st["pos"]
         cand = cl - pos * TRAIL_MULT * a_now
@@ -362,7 +368,6 @@ def evaluate_symbol(symbol):
         st["re_used"] = False
         st["armed"] = 0
 
-    # Trend flip exit
     if REV_EXIT and ONE_PER and MODE == "Trend flip" and st["pos"] != 0 and cur_tdir != prev_tdir and cur_tdir == -st["pos"]:
         pos = st["pos"]
         flip_r = st["banked"] + (1.0 - st["hits"] / 3.0) * pos * (cl - st["entry"]) / st["risk"]
@@ -413,7 +418,6 @@ def evaluate_symbol(symbol):
     sig_l = ready and raw_l and not raw_s and score_l >= MIN_SCORE and allow_l and (not ONE_PER or st["last_sig"] != 1)
     sig_s = ready and raw_s and not raw_l and score_s >= MIN_SCORE and allow_s and (not ONE_PER or st["last_sig"] != -1)
 
-    # Pullback re-entry check
     can_re = ready and st["pos"] == 0 and st["armed"] != 0 and cur_tdir == st["armed"] and st["bars_since_arm"] >= 1
     re_l = can_re and st["armed"] == 1 and lo <= pb_now and cl > pb_now and cl > op and score_l >= MIN_SCORE and allow_l
     re_s = can_re and st["armed"] == -1 and hi >= pb_now and cl < pb_now and cl < op and score_s >= MIN_SCORE and allow_s
@@ -473,7 +477,15 @@ def evaluate_symbol(symbol):
         send_telegram(msg)
 
 def bot_loop():
-    send_telegram("✅ w610 Trend v3 Bot is LIVE on 15m with full TP1/TP2/TP3, Breakeven, Trailing SL & Re-Entry alerts.")
+    send_telegram("✅ w610 Trend v3 Bot is LIVE & synced on 15m (Both mode, TP/SL/BE alerts active).")
+    # Immediately sync to current market trends on startup so no late mid-trend signal fires
+    for idx in range(0, len(SYMBOLS), 2):
+        batch = SYMBOLS[idx:idx+2]
+        for sym in batch:
+            evaluate_symbol(sym)
+        if idx + 2 < len(SYMBOLS):
+            time.sleep(62)
+
     while True:
         now = datetime.now(timezone.utc)
         wait_sec = ((TF_MIN - (now.minute % TF_MIN)) * 60) - now.second + 2
