@@ -8,10 +8,10 @@ import pandas as pd
 from flask import Flask
 from datetime import datetime, timezone, timedelta
 
-# ── ENVIRONMENT VARIABLES
-TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "")
-CHAT_ID        = os.getenv("CHAT_ID", "")
-TWELVE_API_KEY = os.getenv("TWELVE_API_KEY", "")
+# ── CREDENTIALS
+TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "9209316467:AAHEMubvHXBwSTIDsMsc-mvTL2I9Y_TzMOA")
+CHAT_ID        = os.getenv("CHAT_ID", "-1005692437455")
+TWELVE_API_KEY = os.getenv("TWELVE_API_KEY", "d4af71b3d6e349cc8957d8db35651523")
 
 # Gold + Top 5 Trending Forex Pairs
 SYMBOLS = ["XAU/USD", "EUR/USD", "GBP/USD", "USD/JPY", "GBP/JPY", "AUD/USD"]
