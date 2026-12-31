@@ -1,9 +1,11 @@
 import os
 import time
 import math
+import threading
 import requests
 import numpy as np
 import pandas as pd
+from flask import Flask
 from datetime import datetime, timezone, timedelta
 
 # ── ENVIRONMENT VARIABLES
@@ -51,6 +53,13 @@ USE_SR = True
 SR_LEN = 10
 SR_DIST = 1.0
 USE_LOCK = True
+
+# ── KEEP-ALIVE WEB SERVER FOR RENDER
+app = Flask(__name__)
+
+@app.route("/")
+def health():
+    return "w610 Trend v3 Bot is running", 200
 
 def send_telegram(text):
     url = f"https://telegram.org{TELEGRAM_TOKEN}/sendMessage"
@@ -316,7 +325,7 @@ def evaluate_symbol(symbol):
         print(msg)
         send_telegram(msg)
 
-if __name__ == "__main__":
+def bot_loop():
     send_telegram("✅ w610 Trend v3 Bot is LIVE on 15m (XAUUSD, EURUSD, GBPUSD, USDJPY, GBPJPY, AUDUSD).")
     while True:
         now = datetime.now(timezone.utc)
@@ -325,10 +334,14 @@ if __name__ == "__main__":
             wait_sec += TF_MIN * 60
         time.sleep(wait_sec)
 
-        # Process 2 symbols per minute (6 API credits) to respect Twelve Data's 8/min free limit
         for idx in range(0, len(SYMBOLS), 2):
             batch = SYMBOLS[idx:idx+2]
             for sym in batch:
                 evaluate_symbol(sym)
             if idx + 2 < len(SYMBOLS):
                 time.sleep(62)
+
+if __name__ == "__main__":
+    threading.Thread(target=bot_loop, daemon=True).start()
+    port = int(os.environ.get("PORT", 10000))
+    app.run(host="0.0.0.0", port=port)
